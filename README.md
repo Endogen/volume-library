@@ -13,7 +13,7 @@ Screenshots use sample library entries.
 
 ## Install
 
-1. Use an Apple silicon Mac running macOS 14 or later. Version 0.1.0 was tested on macOS 27.0.1 with VeraCrypt **1.26.31** and FUSE-T **1.2.9**. This release accepts that exact VeraCrypt version.
+1. Use an Apple silicon Mac running macOS 14 or later. Version 0.2.0 was tested on macOS 27.2.1 with VeraCrypt **1.26.31** and FUSE-T **1.2.9**. This release accepts that exact VeraCrypt version.
 2. Install [FUSE-T](https://www.fuse-t.org/) and the matching **FUSE-T version** of [VeraCrypt for macOS](https://veracrypt.io/en/Downloads.html). Put VeraCrypt in Applications, or use **Settings → Locate…** to select your copy.
 3. Download and unzip the release, drag **Volume Library.app** to **Applications**, and open it. Click the lock or drive icon in the menu bar.
 
@@ -33,13 +33,13 @@ Newly added volumes default to **read-only**. For write access, open **Advanced 
 
 ## Create a volume
 
-Choose **New Volume…** from the menu bar or library, or press **⌘N**. Set a capacity of at least 5 MiB, enter and confirm a password, then choose a location and filename. The app creates a standard AES-encrypted container with a FAT filesystem and adds it to the library ready to unlock. Creation preserves existing files at the chosen destination.
+Choose **New Volume…** from the menu bar or library, or press **⌘N**. Set a capacity in MiB or GiB (at least 5 MiB), enter and confirm a password, then choose a location and filename. The app creates a standard AES-encrypted container with a FAT filesystem and adds it to the library ready to unlock. Creation preserves existing files at the chosen destination.
 
 <img src="docs/screenshots/create.png" width="450" alt="The New Volume window asks for capacity, a password and confirmation before choosing a location">
 
 ## Manage volumes
 
-- **Favorites and file references.** Right-click a library row to rename it, change its favorite status, or locate a moved file. Removing a reference keeps the container on disk.
+- **Favorites and file references.** Use the ⋯ menu on a library row, or right-click it, to rename it, change its favorite status, or locate a moved file. Removing a reference keeps the container on disk.
 - **Ejection.** Use the eject button when finished. **Eject All** applies to volumes opened here and external mounts you explicitly adopted using **Manage**. Quitting alone can leave files mounted.
 - **Menu bar and startup.** **Move to Menu Bar** hides the windows and Dock icon. **Open Volume Library** brings them back. Settings includes launch at login and system, light or dark appearance.
 - **Local storage.** Volume Library stores bookmarks, display names, favorites and mount preferences in `~/Library/Application Support/VolumeLibrary/library.json`. It passes the password to VeraCrypt through standard input and does not save it.

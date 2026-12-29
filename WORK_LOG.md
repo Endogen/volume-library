@@ -50,4 +50,8 @@
 - The quit alert reads its button choices from the state it displayed. A check finishing behind it could previously turn Cancel into Quit Without Ejecting.
 - Failed unlocks stay in the unlock window. The Dock icon follows the visible or minimized windows. Alerts opened from the popover come to the front. Choosing an existing file for a new volume keeps the typed password.
 - Fixed windows and the popover size to their content. Library rows show the container folder, favorite state and a visible actions menu. New Volume accepts MiB or GiB. “Mounted read-only” appears only for mounts this app made.
-- Checked the demo app and rendered light, dark, empty, long-list and long-name states. All 21 tests passed, including the live round trip. The website and README screenshots still show 0.1.0.
+- Checked the demo app and rendered light, dark, empty, long-list and long-name states. All 21 tests passed, including the live round trip.
+
+### Version 0.2.0
+
+- Raised the version to 0.2.0 (build 2). Rendered new README and website screenshots from the native views with sample entries.
