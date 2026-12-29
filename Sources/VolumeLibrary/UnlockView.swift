@@ -14,7 +14,9 @@ struct UnlockView: View {
     @FocusState private var focused: Bool
 
     private var busy: Bool { model.busyPath != nil }
-    private var valid: Bool { !password.isEmpty && (readOnly || confirmedNormal) && model.canOperate }
+    private var unlocking: Bool { model.busyPath == volume.path }
+    private var needsConfirmation: Bool { !readOnly && !confirmedNormal }
+    private var valid: Bool { !password.isEmpty && !needsConfirmation && model.canOperate }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -30,8 +32,13 @@ struct UnlockView: View {
                 }
                 .textFieldStyle(.plain).focused($focused)
                 .onSubmit(submit).accessibilityLabel("Volume password")
-                Button { revealed.toggle() } label: { Image(systemName: revealed ? "eye.slash" : "eye") }
+                Button {
+                    revealed.toggle()
+                    // Revealing swaps the field, which drops keyboard focus.
+                    Task { focused = true }
+                } label: { Image(systemName: revealed ? "eye.slash" : "eye").frame(width: 22, height: 18).contentShape(Rectangle()) }
                     .buttonStyle(.plain).foregroundStyle(.secondary)
+                    .help(revealed ? "Hide password" : "Show password")
                     .accessibilityLabel(revealed ? "Hide password" : "Show password")
             }
             .padding(11)
@@ -39,7 +46,7 @@ struct UnlockView: View {
             .overlay(RoundedRectangle(cornerRadius: 7).stroke(focused ? Color.accentColor : Color.secondary.opacity(0.3), lineWidth: focused ? 2 : 1))
             .disabled(busy)
 
-            DisclosureGroup("Advanced options", isExpanded: $expanded) {
+            DisclosureGroup(isExpanded: $expanded) {
                 VStack(alignment: .leading, spacing: 10) {
                     Toggle("Mount read-only", isOn: $readOnly)
                     if !readOnly {
@@ -48,27 +55,40 @@ struct UnlockView: View {
                     }
                     Text("Default PIM · No keyfiles\nFor other credentials or hidden-volume protection, use VeraCrypt.")
                         .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                }.padding(.top, 8)
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, 8)
+            } label: {
+                HStack {
+                    Text("Advanced options")
+                    Spacer()
+                    Text(readOnly ? "Read-only" : "Read and write").foregroundStyle(.secondary)
+                }.contentShape(Rectangle()).onTapGesture { expanded.toggle() }
             }.disabled(busy)
-                .onChange(of: expanded) { _, value in controller.resizeUnlock(expanded: value) }
 
             Toggle("Open in Finder after mounting", isOn: $openAfter).disabled(busy)
             if model.demo { Text("Try any password. “wrong” demonstrates an error.").font(.system(size: 11)).foregroundStyle(.secondary) }
-            if let notice = model.notice {
-                Text(notice).font(.system(size: 11)).foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true).accessibilityLabel(notice)
+            if let error = model.unlockError {
+                Label(error, systemImage: "exclamationmark.circle").font(.system(size: 12)).foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if needsConfirmation && !expanded {
+                Text("Confirm in Advanced options that this volume has no hidden volume, or mount it read-only.")
+                    .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            Spacer(minLength: 0)
             HStack {
-                if busy { ProgressView().controlSize(.small); Text("Unlocking…").font(.system(size: 12)).foregroundStyle(.secondary) }
+                if unlocking { ProgressView().controlSize(.small); Text("Unlocking…").font(.system(size: 12)).foregroundStyle(.secondary) }
                 Spacer()
                 Button("Cancel") { password = ""; controller.finishUnlock() }.keyboardShortcut(.cancelAction).disabled(busy)
                 Button("Unlock", action: submit).buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction).disabled(!valid || busy)
             }
         }
-        .padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onAppear { readOnly = volume.readOnly; openAfter = volume.openAfterMount; focused = true }
+        .padding(24).frame(width: 440).fixedSize(horizontal: false, vertical: true)
+        .onAppear {
+            readOnly = volume.readOnly
+            // Write access is only saved after this was confirmed for the same container.
+            confirmedNormal = !volume.readOnly
+            openAfter = volume.openAfterMount
+            focused = true
+        }
         .onDisappear { password = ""; revealed = false }
     }
 

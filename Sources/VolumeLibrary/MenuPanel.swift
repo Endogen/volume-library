@@ -4,18 +4,21 @@ import VolumeCore
 struct MenuPanel: View {
     @Bindable var model: AppModel
     let controller: AppController
+    @State private var listHeight: CGFloat = 0
+    /// Longer lists scroll, so the commands stay on screen.
+    private let maximumListHeight: CGFloat = 320
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Volumes").font(.system(size: 26, weight: .bold))
-                    Text(model.state.isFresh ? "\(model.mountedCount) mounted" : "Status unavailable")
+                    Text(model.statusSummary)
                         .font(.system(size: 13)).foregroundStyle(.secondary)
                 }
                 Spacer()
                 if model.demo { DemoLabel() }
-            }.padding(.bottom, 22)
+            }.padding(.bottom, 18)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
@@ -34,7 +37,7 @@ struct MenuPanel: View {
                                 VolumeRow(model: model, controller: controller, volume: volume, compact: true)
                             }
                             ForEach(model.externalMounts, id: \.container) { mount in
-                                ExternalMountRow(model: model, controller: controller, mount: mount)
+                                ExternalMountRow(model: model, controller: controller, mount: mount, compact: true)
                             }
                         }
                     }
@@ -46,19 +49,27 @@ struct MenuPanel: View {
                             }
                         }
                     }
-                    if model.volumes.isEmpty && model.externalMounts.isEmpty {
+                    if model.mountedVolumes.isEmpty && model.externalMounts.isEmpty && model.favorites.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("No saved volumes").font(.system(size: 14, weight: .medium))
-                            Text("Create a volume or add an existing container.")
+                            Text(model.volumes.isEmpty ? "No saved volumes" : "No favorites").font(.system(size: 14, weight: .medium))
+                            Text(model.volumes.isEmpty ? "Create a volume or add an existing container."
+                                 : "Open the library to unlock a volume or add it to your favorites.")
                                 .font(.system(size: 12)).foregroundStyle(.secondary)
-                        }.padding(.vertical, 8)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
-                    if let notice = model.notice {
-                        Text(notice).font(.system(size: 12)).foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }.padding(.trailing, 2)
-            }.scrollIndicators(.hidden)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { listHeight = $0 }
+            }
+            .frame(height: min(listHeight, maximumListHeight))
+            .scrollBounceBehavior(.basedOnSize)
+            .scrollIndicatorsFlash(onAppear: true)
+
+            // Outside the list, where a long one can't push it out of sight.
+            if let notice = model.notice {
+                NoticeBar(text: notice) { model.notice = nil }.padding(.top, 14)
+            }
 
             Divider().padding(.vertical, 14)
             VStack(alignment: .leading, spacing: 2) {
@@ -73,7 +84,8 @@ struct MenuPanel: View {
             }
         }
         .padding(22)
-        .frame(width: 352, height: 520)
+        .frame(width: 352)
+        .fixedSize(horizontal: false, vertical: true)
         .background(.regularMaterial)
     }
 
@@ -125,24 +137,80 @@ struct ExternalMountRow: View {
     @Bindable var model: AppModel
     let controller: AppController
     let mount: Mount
+    var compact = false
 
     var body: some View {
         let name = URL(fileURLWithPath: mount.container).deletingPathExtension().lastPathComponent
-        HStack {
-            Image(systemName: "externaldrive").foregroundStyle(.secondary)
-            Text(name).lineLimit(1).help(mount.container)
-            Spacer()
+        HStack(spacing: 10) {
+            VolumeSymbol(mounted: true, fresh: model.state.isFresh, compact: compact)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(name).font(.system(size: compact ? 15 : 14, weight: compact ? .regular : .medium)).lineLimit(1)
+                if mount.mountPoint == nil || !compact {
+                    RowDetail(status: model.busyPath == mount.container ? model.activity?.label ?? "" : mount.mountPoint == nil ? "Partially attached" : "Mounted",
+                              location: compact ? nil : mount.container)
+                }
+            }.help(mount.container)
+            Spacer(minLength: 4)
+            MountedActions(model: model, controller: controller, mount: mount, name: name)
+        }.padding(.vertical, compact ? 9 : 12)
+    }
+}
+
+private struct VolumeSymbol: View {
+    let mounted: Bool
+    let fresh: Bool
+    let compact: Bool
+
+    var body: some View {
+        Image(systemName: mounted ? "externaldrive.fill" : "externaldrive")
+            .font(.system(size: compact ? 19 : 25))
+            .foregroundStyle(mounted && fresh ? Color.green : Color.secondary)
+            .frame(width: compact ? 24 : 34)
+            .accessibilityHidden(true)
+    }
+}
+
+/// Status always stays readable. The container's folder gives way first.
+private struct RowDetail: View {
+    let status: String
+    let location: String?
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Text(status).lineLimit(1).layoutPriority(1)
+            if let location {
+                Text("·").accessibilityHidden(true)
+                Text(((location as NSString).deletingLastPathComponent as NSString).abbreviatingWithTildeInPath)
+                    .lineLimit(1).truncationMode(.middle)
+            }
+        }.font(.system(size: 12)).foregroundStyle(.secondary)
+    }
+}
+
+private struct MountedActions: View {
+    @Bindable var model: AppModel
+    let controller: AppController
+    let mount: Mount
+    let name: String
+
+    var body: some View {
+        if model.busyPath == mount.container {
+            ProgressView().controlSize(.small).frame(width: 28).accessibilityLabel("Working on \(name)")
+        } else {
             Button { model.openInFinder(mount) } label: { Image(systemName: "folder") }
+                .help("Open \(name) in Finder").accessibilityLabel("Open \(name) in Finder")
                 .disabled(!model.state.isFresh || mount.mountPoint == nil)
-                .accessibilityLabel("Open \(name) in Finder")
             if model.state.managedPaths.contains(mount.container) {
                 Button { Task { _ = await model.eject(mount); controller.updateStatusIcon() } }
                     label: { Image(systemName: "eject") }
-                    .disabled(!model.canOperate).accessibilityLabel("Eject \(name)")
+                    .help("Eject \(name)").accessibilityLabel("Eject \(name)")
+                    .disabled(!model.canOperate)
             } else {
                 Button("Manage…") { controller.adopt(mount) }.disabled(!model.canOperate)
+                    .help("Mounted outside this app. Manage it to eject it here.")
+                    .accessibilityLabel("Manage \(name)")
             }
-        }.font(.system(size: 13))
+        }
     }
 }
 
@@ -152,54 +220,63 @@ struct VolumeRow: View {
     let volume: SavedVolume
     var compact = false
 
+    private var mount: Mount? { model.mount(for: volume) }
+    private var status: String { model.subtitle(for: volume) }
+    /// The popover stays quiet unless a row needs explaining.
+    private var showsDetail: Bool { !compact || !["Mounted", "Mounted read-only", "Locked", "Unavailable"].contains(status) }
+
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: model.mount(for: volume) == nil ? "externaldrive" : "externaldrive.fill")
-                .font(.system(size: compact ? 19 : 25))
-                .foregroundStyle(model.mount(for: volume) != nil && model.state.isFresh ? Color.green : Color.secondary)
-                .frame(width: compact ? 24 : 34)
+            VolumeSymbol(mounted: mount != nil, fresh: model.state.isFresh, compact: compact)
             VStack(alignment: .leading, spacing: 3) {
-                Text(volume.name).font(.system(size: compact ? 15 : 14, weight: compact ? .regular : .medium)).lineLimit(1)
-                if !compact { Text(model.subtitle(for: volume)).font(.system(size: 12)).foregroundStyle(.secondary) }
+                HStack(spacing: 5) {
+                    Text(volume.name).font(.system(size: compact ? 15 : 14, weight: compact ? .regular : .medium)).lineLimit(1)
+                    if !compact && volume.favorite {
+                        Image(systemName: "star.fill").font(.system(size: 9)).foregroundStyle(.secondary)
+                            .help("Shown in the menu bar").accessibilityLabel("Favorite")
+                    }
+                }
+                if showsDetail { RowDetail(status: status, location: compact ? nil : volume.path) }
             }
             Spacer(minLength: 4)
             rowAction
+            if !compact {
+                Menu { commands } label: { Image(systemName: "ellipsis") }
+                    .menuStyle(.button).buttonStyle(.borderless).menuIndicator(.hidden).fixedSize()
+                    .help("More actions for \(volume.name)").accessibilityLabel("More actions for \(volume.name)")
+            }
         }
         .padding(.vertical, compact ? 9 : 12)
         .contentShape(Rectangle())
         .help(volume.path)
-        .contextMenu {
-            Button(volume.favorite ? "Remove from Favorites" : "Add to Favorites") {
-                model.update(volume.id) { $0.favorite.toggle() }
-            }
-            Button("Rename…") { controller.rename(volume) }
-            Button("Locate…") { controller.chooseVolume(replacing: volume.id) }
-                .disabled(model.mount(for: volume) != nil || model.busyPath != nil)
-            Divider()
-            Button("Remove from Library…") { controller.remove(volume) }
-                .disabled(model.mount(for: volume) != nil || model.busyPath != nil)
+        .contextMenu { commands }
+    }
+
+    @ViewBuilder private var commands: some View {
+        Button(volume.favorite ? "Remove from Favorites" : "Add to Favorites") {
+            model.update(volume.id) { $0.favorite.toggle() }
         }
+        Button("Rename…") { controller.rename(volume) }
+        Button("Show Container in Finder") { controller.revealContainer(volume) }
+            .disabled(model.demo || !model.isAvailable(volume))
+        Button("Locate…") { controller.chooseVolume(replacing: volume.id) }
+            .disabled(mount != nil || model.busyPath != nil)
+        Divider()
+        Button("Remove from Library…") { controller.remove(volume) }
+            .disabled(mount != nil || model.busyPath != nil)
     }
 
     @ViewBuilder private var rowAction: some View {
-        if model.busyPath == volume.path {
+        if let mount {
+            MountedActions(model: model, controller: controller, mount: mount, name: volume.name)
+        } else if model.busyPath == volume.path {
             ProgressView().controlSize(.small).frame(width: 28).accessibilityLabel("Working on \(volume.name)")
-        } else if let mount = model.mount(for: volume) {
-            Button { model.openInFinder(volume) } label: { Image(systemName: "folder") }
-                .help("Open \(volume.name) in Finder").accessibilityLabel("Open \(volume.name) in Finder")
-                .disabled(!model.state.isFresh || mount.mountPoint == nil)
-            if model.state.managedPaths.contains(volume.path) {
-                Button {
-                    Task { _ = await model.eject(mount); controller.updateStatusIcon() }
-                } label: { Image(systemName: "eject") }
-                .help("Eject \(volume.name)").accessibilityLabel("Eject \(volume.name)")
-                .disabled(!model.canOperate)
-            } else {
-                Button("Manage…") { controller.adopt(mount) }.disabled(!model.canOperate)
-            }
         } else if !model.isAvailable(volume) {
             if compact { Text("Unavailable").font(.system(size: 12)).foregroundStyle(.secondary) }
-            else { Button("Locate…") { controller.chooseVolume(replacing: volume.id) } }
+            else {
+                Button("Locate…") { controller.chooseVolume(replacing: volume.id) }
+                    .disabled(model.busyPath != nil).accessibilityLabel("Locate \(volume.name)")
+            }
         } else {
             Button("Unlock") { controller.showUnlock(volume) }
                 .buttonStyle(.borderedProminent).disabled(!model.canOperate)

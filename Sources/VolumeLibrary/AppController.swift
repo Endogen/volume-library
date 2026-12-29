@@ -4,7 +4,7 @@ import ServiceManagement
 import VolumeCore
 
 @MainActor
-final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation {
     let model = AppModel()
     private var statusItem: NSStatusItem?
     private let popover = NSPopover()
@@ -23,8 +23,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         configureMenu()
         installStatusItem()
         popover.behavior = .transient
-        popover.contentSize = NSSize(width: 352, height: 520)
-        popover.contentViewController = NSHostingController(rootView: MenuPanel(model: model, controller: self))
+        let panel = NSHostingController(rootView: MenuPanel(model: model, controller: self))
+        panel.sizingOptions = .preferredContentSize
+        popover.contentViewController = panel
         Task {
             if CommandLine.arguments.contains("--demo") { await model.setDemo(true) }
             else { await model.refresh() }
@@ -35,13 +36,24 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         polling = Task {
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(10))
+                // Each check verifies VeraCrypt's signature and launches it. Poll less while nothing is on screen.
+                try? await Task.sleep(for: .seconds(isShowingInterface ? 10 : 30))
                 guard !Task.isCancelled else { return }
                 await model.refresh()
                 updateStatusIcon()
             }
         }
-        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(refreshState), name: NSWorkspace.didWakeNotification, object: nil)
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(refreshState), name: name, object: nil)
+        }
+    }
+
+    private var windows: [NSWindow] { [libraryWindow, unlockWindow, creationWindow, settingsWindow].compactMap { $0 } }
+    private var isShowingInterface: Bool { popover.isShown || windows.contains(where: \.isVisible) }
+    /// Keep the Dock icon only while it leads somewhere. Minimized windows live in the Dock too.
+    private func updateActivationPolicy() {
+        let needed = windows.contains { $0.isVisible || $0.isMiniaturized }
+        NSApp.setActivationPolicy(needed ? .regular : .accessory)
     }
 
     func applyAppearance(_ preference: String) {
@@ -59,8 +71,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func updateStatusIcon() {
-        let symbol = model.state.isFresh ? (model.mountedCount > 0 ? "externaldrive.fill" : "lock") : "exclamationmark.triangle"
-        let description = "Volume Library, \(model.state.isFresh ? "\(model.mountedCount) mounted" : "status unknown")"
+        let unknown = !model.state.isFresh && model.setupMessage != nil
+        let symbol = unknown ? "exclamationmark.triangle" : model.mountedCount > 0 ? "externaldrive.fill" : "lock"
+        let description = "Volume Library, \(model.statusSummary)"
         guard let button = statusItem?.button, button.toolTip != description else { return }
         button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: description)
         button.image?.isTemplate = true
@@ -82,8 +95,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func showLibrary() {
         closeMenu()
         if libraryWindow == nil {
-            libraryWindow = makeWindow(title: "Volume Library", width: 720, height: 520,
-                                       root: LibraryView(model: model, controller: self), resizable: true)
+            libraryWindow = makeWindow(title: "Volume Library", root: LibraryView(model: model, controller: self),
+                                       resizableFrom: NSSize(width: 720, height: 520))
             libraryWindow?.minSize = NSSize(width: 620, height: 420)
         }
         present(libraryWindow)
@@ -100,27 +113,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func showUnlock(_ volume: SavedVolume) {
         guard model.busyPath == nil else { return }
         closeMenu()
-        model.notice = nil
+        model.unlockError = nil
         unlockWindow?.close()
-        unlockWindow = makeWindow(title: "Unlock \(volume.name)", width: 440, height: model.demo ? 326 : 300,
-                                  root: UnlockView(model: model, controller: self, volume: volume), resizable: false)
+        unlockWindow = makeWindow(title: "Unlock \(volume.name)",
+                                  root: UnlockView(model: model, controller: self, volume: volume))
         unlockWindow?.identifier = NSUserInterfaceItemIdentifier("unlock")
         present(unlockWindow)
     }
-    func resizeUnlock(expanded: Bool) {
-        unlockWindow?.setContentSize(NSSize(width: 440, height: (expanded ? 470 : 300) + (model.demo ? 26 : 0)))
-    }
     func finishUnlock() {
         unlockWindow?.close()
-        unlockWindow = nil
         updateStatusIcon()
-        if libraryWindow?.isVisible != true { NSApp.setActivationPolicy(.accessory) }
     }
     @objc func showSettings() {
         closeMenu()
         if settingsWindow == nil {
-            settingsWindow = makeWindow(title: "Settings", width: 468, height: 240,
-                                        root: SettingsView(model: model, controller: self), resizable: false)
+            settingsWindow = makeWindow(title: "Settings", root: SettingsView(model: model, controller: self))
         }
         present(settingsWindow)
     }
@@ -129,8 +136,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard model.canCreate else { return }
         closeMenu()
         if creationWindow == nil {
-            creationWindow = makeWindow(title: "New Volume", width: 450, height: 328,
-                                        root: NewVolumeView(model: model, controller: self), resizable: false)
+            creationWindow = makeWindow(title: "New Volume", root: NewVolumeView(model: model, controller: self))
         }
         present(creationWindow)
     }
@@ -156,7 +162,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         picker.allowsMultipleSelection = false
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
-        if picker.runModal() == .OK, let url = picker.url { model.add(url, replacing: id) }
+        guard picker.runModal() == .OK, let url = picker.url else {
+            updateActivationPolicy()
+            return
+        }
+        model.add(url, replacing: id)
         showLibrary()
     }
     func locateVeraCrypt() {
@@ -171,6 +181,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             Task { await model.reconnect(); updateStatusIcon() }
         }
     }
+    func revealContainer(_ volume: SavedVolume) {
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: volume.path)])
+    }
     func openVeraCrypt() {
         NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: model.appPath), configuration: .init())
     }
@@ -181,12 +194,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func confirmEjectAll() {
         closeMenu()
         let alert = NSAlert()
+        let count = model.managedMounts.count
         alert.messageText = "Eject all managed volumes?"
-        alert.informativeText = "\(model.managedMounts.count) volumes will be ejected. Volumes mounted outside this app are left alone."
+        alert.informativeText = "\(volumeCount(count)) will be ejected. Volumes mounted outside this app are left alone."
         alert.addButton(withTitle: "Eject All")
         alert.addButton(withTitle: "Cancel")
-        NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard run(alert) == .alertFirstButtonReturn else { return }
         Task { _ = await model.ejectAll(); updateStatusIcon(); showMenu() }
     }
     func adopt(_ mount: Mount) {
@@ -196,8 +209,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         alert.informativeText = "It will be included in Eject All and Eject and Quit for this session."
         alert.addButton(withTitle: "Manage Volume")
         alert.addButton(withTitle: "Cancel")
-        if alert.runModal() == .alertFirstButtonReturn { model.adopt(mount) }
+        if run(alert) == .alertFirstButtonReturn { model.adopt(mount) }
     }
+    /// Menu bar apps are usually inactive, which would leave the alert behind other windows.
+    private func run(_ alert: NSAlert) -> NSApplication.ModalResponse {
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal()
+    }
+    private func volumeCount(_ count: Int) -> String { count == 1 ? "1 volume" : "\(count) volumes" }
 
     func rename(_ volume: SavedVolume) {
         closeMenu()
@@ -210,7 +229,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         alert.addButton(withTitle: "Rename")
         alert.addButton(withTitle: "Cancel")
         alert.window.initialFirstResponder = field
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard run(alert) == .alertFirstButtonReturn else { return }
         let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         if !name.isEmpty { model.update(volume.id) { $0.name = name } }
     }
@@ -222,7 +241,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         alert.informativeText = "The container and its files will stay exactly where they are."
         alert.addButton(withTitle: "Remove Reference")
         alert.addButton(withTitle: "Cancel")
-        if alert.runModal() == .alertFirstButtonReturn { model.remove(volume.id) }
+        if run(alert) == .alertFirstButtonReturn { model.remove(volume.id) }
     }
 
     @objc private func refreshState() { Task { await model.refresh(); updateStatusIcon() } }
@@ -237,16 +256,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         if model.state.isFresh && model.mountedCount == 0 { return .terminateNow }
         closeMenu()
+        // Status checks keep running behind the alert. Interpret its buttons by what was shown.
+        let targets = model.managedMounts.count
+        let mounted = model.mountedCount
         let alert = NSAlert()
-        alert.messageText = model.state.isFresh ? (model.mountedCount == 1 ? "1 volume is still mounted" : "\(model.mountedCount) volumes are still mounted") : "Mount status is unknown"
-        alert.informativeText = "Quitting alone leaves mounted files accessible. Eject and Quit applies only to the \(model.managedMounts.count) volumes managed by this app."
-        if !model.managedMounts.isEmpty { alert.addButton(withTitle: "Eject and Quit") }
+        alert.messageText = model.state.isFresh ? "\(volumeCount(mounted)) \(mounted == 1 ? "is" : "are") still mounted" : "Mount status is unknown"
+        alert.informativeText = "Quitting alone leaves mounted files accessible."
+        if targets > 0 {
+            alert.informativeText += targets == mounted ? " Eject and Quit locks them first."
+                : " Eject and Quit applies only to the \(volumeCount(targets)) managed by this app."
+            alert.addButton(withTitle: "Eject and Quit")
+        }
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Quit Without Ejecting")
-        NSApp.activate(ignoringOtherApps: true)
-        let response = alert.runModal()
-        let hasTargets = !model.managedMounts.isEmpty
-        if response.rawValue == (hasTargets ? 1002 : 1001) { return .terminateNow }
+        let response = run(alert)
+        let hasTargets = targets > 0
+        if response == (hasTargets ? .alertThirdButtonReturn : .alertSecondButtonReturn) { return .terminateNow }
         if hasTargets && response == .alertFirstButtonReturn {
             quitting = true
             Task {
@@ -270,26 +295,27 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow else { return }
         if window === creationWindow {
-            window.contentView = nil
+            window.contentViewController = nil
             creationWindow = nil
         } else if window === unlockWindow {
-            window.contentView = nil
+            window.contentViewController = nil
             unlockWindow = nil
         }
+        // The window still counts as visible until this notification returns.
+        DispatchQueue.main.async { self.updateActivationPolicy() }
     }
 
-    private func makeWindow<Content: View>(title: String, width: CGFloat, height: CGFloat,
-                                           root: Content, resizable: Bool) -> NSWindow {
-        var style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable]
-        if resizable { style.insert(.resizable) }
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
-                              styleMask: style, backing: .buffered, defer: false)
+    /// Fixed windows follow their content's height. Pass a size for a window the user can resize.
+    private func makeWindow<Content: View>(title: String, root: Content, resizableFrom size: NSSize? = nil) -> NSWindow {
+        let host = NSHostingController(rootView: root)
+        host.sizingOptions = size == nil ? .preferredContentSize : []
+        let window = NSWindow(contentViewController: host)
+        window.styleMask = [.titled, .closable, .miniaturizable]
+        if size != nil { window.styleMask.insert(.resizable) }
+        // Size the window before centering it. SwiftUI would otherwise resize it after it appears.
+        host.view.layoutSubtreeIfNeeded()
+        window.setContentSize(size ?? host.view.fittingSize)
         window.title = title
-        let host = NSHostingView(rootView: root)
-        host.sizingOptions = []
-        host.autoresizingMask = [.width, .height]
-        window.contentView = host
-        window.setContentSize(NSSize(width: width, height: height))
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.center()
@@ -298,12 +324,24 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func present(_ window: NSWindow?) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        if window?.isMiniaturized == true { window?.deminiaturize(nil) }
         window?.makeKeyAndOrderFront(nil)
+    }
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        switch item.action {
+        case #selector(newVolume): model.canCreate
+        case #selector(moveToMenuBar), #selector(refreshState): model.busyPath == nil
+        default: true
+        }
     }
     private func configureMenu() {
         let main = NSMenu()
         let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "About Volume Library", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Hide Volume Library", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Quit Volume Library", action: #selector(requestQuit), keyEquivalent: "q")
         let appItem = NSMenuItem(); appItem.submenu = appMenu; main.addItem(appItem)
@@ -311,9 +349,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         file.addItem(withTitle: "New Volume…", action: #selector(newVolume), keyEquivalent: "n")
         file.addItem(withTitle: "Add Volume…", action: #selector(addVolume), keyEquivalent: "o")
         file.addItem(withTitle: "Open Volume Library", action: #selector(showLibrary), keyEquivalent: "1")
+        file.addItem(withTitle: "Refresh Status", action: #selector(refreshState), keyEquivalent: "r")
         file.addItem(withTitle: "Move to Menu Bar", action: #selector(moveToMenuBar), keyEquivalent: "")
         let fileItem = NSMenuItem(); fileItem.submenu = file; main.addItem(fileItem)
         let edit = NSMenu(title: "Edit")
+        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        edit.addItem(.separator())
         edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
         edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")

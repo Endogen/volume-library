@@ -2,6 +2,18 @@ import AppKit
 import Observation
 import VolumeCore
 
+enum Activity {
+    case creating, unlocking, ejecting
+
+    var label: String {
+        switch self {
+        case .creating: "Creating…"
+        case .unlocking: "Unlocking…"
+        case .ejecting: "Ejecting…"
+        }
+    }
+}
+
 @MainActor @Observable
 final class AppModel {
     var volumes: [SavedVolume] = []
@@ -9,7 +21,14 @@ final class AppModel {
     var backendInfo: BackendInfo?
     var setupMessage: String?
     var notice: String?
-    var busyPath: String?
+    /// Belongs to the unlock window, so a failed attempt does not linger in the library.
+    var unlockError: String?
+    private(set) var busyPath: String?
+    private(set) var activity: Activity?
+    /// Mounts this app made read-only. The saved preference says nothing about mounts made elsewhere.
+    private var readOnlyMounts: [Mount] = []
+    /// Observed separately from the mount list so reconnecting a disk updates its rows.
+    private var missing: Set<UUID> = []
     @ObservationIgnored private var refreshID: UUID?
     var demo = false
     var libraryLoadFailed = false
@@ -37,15 +56,25 @@ final class AppModel {
     var externalMounts: [Mount] { state.mounts.filter { m in !volumes.contains { $0.path == m.container } } }
 
     func mount(for volume: SavedVolume) -> Mount? { state.mounts.first { $0.container == volume.path } }
-    func isAvailable(_ volume: SavedVolume) -> Bool {
-        if demo { return volume.name != "Travel" }
-        return FileManager.default.fileExists(atPath: volume.path)
+    func isAvailable(_ volume: SavedVolume) -> Bool { !missing.contains(volume.id) }
+    private func updateAvailability() {
+        let current = Set(volumes.filter {
+            demo ? $0.path == "/Demo/Travel.hc" : !FileManager.default.fileExists(atPath: $0.path)
+        }.map(\.id))
+        if missing != current { missing = current }
+    }
+    var statusSummary: String {
+        if state.isFresh { return "\(mountedCount) mounted" }
+        return setupMessage == nil ? "Checking mount status…" : "Mount status unknown"
     }
     func subtitle(for volume: SavedVolume) -> String {
-        if busyPath == volume.path { return "Working…" }
+        if busyPath == volume.path, let activity { return activity.label }
         if !isAvailable(volume), mount(for: volume) == nil { return "Unavailable" }
         if !state.isFresh { return mount(for: volume) == nil ? "Status unknown" : "Last seen mounted" }
-        if let mount = mount(for: volume) { return mount.mountPoint == nil ? "Partially attached" : "Mounted" }
+        if let mount = mount(for: volume) {
+            if mount.mountPoint == nil { return "Partially attached" }
+            return state.managedPaths.contains(volume.path) && readOnlyMounts.contains(mount) ? "Mounted read-only" : "Mounted"
+        }
         return "Locked"
     }
 
@@ -54,10 +83,12 @@ final class AppModel {
         refreshID = nil
         if !demo { backend = VeraCryptBackend(appURL: URL(fileURLWithPath: appPath)) }
         backendInfo = nil
+        setupMessage = nil
         await refresh()
     }
 
     func refresh() async {
+        updateAvailability()
         guard busyPath == nil, refreshID == nil else { return }
         let id = UUID()
         refreshID = id
@@ -83,10 +114,15 @@ final class AppModel {
         }
     }
 
-    private func beginOperation(at path: String) {
+    private func beginOperation(_ activity: Activity, at path: String) {
         // The operation performs its own checks. Discard any earlier poll still in flight.
         refreshID = nil
         busyPath = path
+        self.activity = activity
+    }
+    private func endOperation() {
+        busyPath = nil
+        activity = nil
     }
 
     func setDemo(_ enabled: Bool) async {
@@ -111,29 +147,35 @@ final class AppModel {
 
     func unlock(_ volume: SavedVolume, password: String, readOnly: Bool, openAfter: Bool) async -> Bool {
         guard canOperate else { return false }
-        beginOperation(at: volume.path)
+        beginOperation(.unlocking, at: volume.path)
         notice = nil
-        defer { busyPath = nil }
-        guard await verifyBackend() else { return false }
+        unlockError = nil
+        defer { endOperation() }
+        guard await verifyBackend() else {
+            unlockError = setupMessage
+            return false
+        }
         do {
             state.apply(try await backend.list())
             guard mount(for: volume) == nil else {
-                notice = "This volume is already mounted. Its status has been refreshed."
+                unlockError = "This volume is already mounted. Its status has been refreshed."
                 return false
             }
             try await backend.mount(path: volume.path, password: password, readOnly: readOnly)
             state.apply(try await backend.list())
             guard let mounted = mount(for: volume) else { throw IntegrationError.operationFailed }
+            readOnlyMounts.removeAll { $0.container == volume.path }
+            if readOnly { readOnlyMounts.append(mounted) }
             state.adopt(volume.path)
             if mounted.mountPoint == nil {
-                notice = "The encrypted volume attached, but its filesystem did not mount. Eject it before trying again."
+                unlockError = "The encrypted volume attached, but its filesystem did not mount. Eject it before trying again."
                 return false
             }
             update(volume.id) { $0.readOnly = readOnly; $0.openAfterMount = openAfter }
             if openAfter { openInFinder(volume) }
             return true
         } catch {
-            notice = readable(error)
+            unlockError = readable(error)
             await reconcileAfterFailure()
             return false
         }
@@ -141,9 +183,9 @@ final class AppModel {
 
     func eject(_ mount: Mount) async -> Bool {
         guard canOperate, state.managedPaths.contains(mount.container) else { return false }
-        beginOperation(at: mount.container)
+        beginOperation(.ejecting, at: mount.container)
         notice = nil
-        defer { busyPath = nil }
+        defer { endOperation() }
         guard await verifyBackend() else { return false }
         do {
             state.apply(try await backend.list())
@@ -173,14 +215,17 @@ final class AppModel {
         return state.isFresh && state.ejectTargets.isEmpty
     }
 
-    func adopt(_ mount: Mount) { state.adopt(mount.container) }
+    func adopt(_ mount: Mount) {
+        readOnlyMounts.removeAll { $0.container == mount.container }
+        state.adopt(mount.container)
+    }
 
     func create(at url: URL, sizeMiB: Int, password: String) async throws {
         guard canCreate, let installed = backend as? VeraCryptBackend else {
             throw CocoaError(.userCancelled)
         }
-        beginOperation(at: url.path)
-        defer { busyPath = nil }
+        beginOperation(.creating, at: url.path)
+        defer { endOperation() }
         try await installed.create(at: url, sizeMiB: sizeMiB, password: password)
         notice = nil
         add(url)
@@ -197,12 +242,18 @@ final class AppModel {
             }
             let bookmark = try resolved.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
             if let id {
-                update(id) { $0.path = resolved.path; $0.bookmark = bookmark }
+                update(id) {
+                    // Write access was confirmed for the previous file, which may not be this one.
+                    if $0.path != resolved.path { $0.readOnly = true }
+                    $0.path = resolved.path
+                    $0.bookmark = bookmark
+                }
             } else {
                 volumes.append(SavedVolume(name: resolved.deletingPathExtension().lastPathComponent,
                                            path: resolved.path, bookmark: bookmark))
                 persist()
             }
+            updateAvailability()
         } catch { notice = "Couldn’t save this file reference. Choose a readable local container file." }
     }
 
@@ -240,6 +291,7 @@ final class AppModel {
             libraryLoadFailed = true
             notice = "The saved library could not be read. It has been left untouched."
         }
+        updateAvailability()
     }
     private func resolveBookmark(_ volume: SavedVolume) -> SavedVolume {
         guard let data = volume.bookmark else { return volume }
@@ -264,7 +316,6 @@ final class AppModel {
             backendInfo = nil
             state.invalidate()
             setupMessage = readable(error)
-            notice = setupMessage
             return false
         }
     }
@@ -276,6 +327,7 @@ final class AppModel {
         if let error = error as? IntegrationError { return error.localizedDescription }
         switch error as? BackendError {
         case .invalidPassword: return "Use a password of 1–128 UTF-8 bytes without line breaks or NUL characters."
+        case .invalidPath: return "This file’s name or folder contains a line break, which VeraCrypt can’t handle. Rename it and try again."
         case .timedOut: return "VeraCrypt took too long. Check the refreshed mount status before trying again."
         case .malformedSnapshot: return "Mount status could not be read reliably. No volume will be assumed locked."
         default: return "Couldn’t communicate with VeraCrypt. Check its installation, then retry."

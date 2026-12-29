@@ -40,3 +40,14 @@
 - Reproduced the disabled Unlock button with a paused backend check. Routine polling now coalesces duplicate reads and publishes only changes to the mount list, backend availability or error. An operation or backend change supersedes pending reads. The menu bar icon updates when its status changes. Regression tests cover a click during a pending check, unchanged observation, failure and recovery.
 - All 17 tests passed, including the live read/write persistence test. Updated and relaunched the installed app with the library open.
 - Recaptured the New Volume content in dark appearance with its native background and replaced the framed JPEG in the README.
+
+## 29 December 2026
+
+### Unlock dead end, stale rows and interface pass
+
+- Reproduced a disabled Unlock button in demo mode. A volume saved with write access reopened with its hidden-volume confirmation cleared inside the collapsed Advanced options. The window now restores the confirmation, shows the access mode while collapsed and explains a disabled button. Locating a different file resets the reference to read-only.
+- Rows now update when a disk holding a container disconnects or returns. Polling had stopped publishing that change. Mount and unmount notifications also trigger a check, and polling slows from 10 to 30 seconds while no window or popover is open.
+- The quit alert reads its button choices from the state it displayed. A check finishing behind it could previously turn Cancel into Quit Without Ejecting.
+- Failed unlocks stay in the unlock window. The Dock icon follows the visible or minimized windows. Alerts opened from the popover come to the front. Choosing an existing file for a new volume keeps the typed password.
+- Fixed windows and the popover size to their content. Library rows show the container folder, favorite state and a visible actions menu. New Volume accepts MiB or GiB. “Mounted read-only” appears only for mounts this app made.
+- Checked the demo app and rendered light, dark, empty, long-list and long-name states. All 21 tests passed, including the live round trip. The website and README screenshots still show 0.1.0.

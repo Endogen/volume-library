@@ -67,3 +67,17 @@ private actor CheckBackend: VolumeBackend {
     #expect(model.canOperate)
     #expect(model.setupMessage == nil)
 }
+
+@MainActor @Test func readOnlyLabelRequiresAMountMadeHere() async {
+    let backend = CheckBackend()
+    let model = AppModel(backend: backend, store: LibraryStore(url: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)))
+    let volume = SavedVolume(name: "Test", path: "/test.hc", readOnly: true)
+    await backend.mount(path: volume.path, password: "", readOnly: false)
+    await model.refresh()
+    if let mount = model.mount(for: volume) { model.adopt(mount) }
+    #expect(model.managedMounts.count == 1)
+    #expect(model.subtitle(for: volume) == "Mounted")
+    if let mount = model.mount(for: volume) { #expect(await model.eject(mount)) }
+    #expect(await model.unlock(volume, password: "test", readOnly: true, openAfter: false))
+    #expect(model.subtitle(for: volume) == "Mounted read-only")
+}
